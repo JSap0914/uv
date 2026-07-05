@@ -826,11 +826,36 @@ impl DataWithCachePolicy {
     #[instrument]
     fn from_path_sync(path: &Path) -> Result<Self, Error> {
         let file = fs_err::File::open(path).map_err(ErrorKind::Io)?;
-        // Note that we don't wrap our file in a buffer because it will just
-        // get passed to AlignedVec::extend_from_reader, which doesn't benefit
-        // from an intermediary buffer. In effect, the AlignedVec acts as the
-        // buffer.
-        Self::from_reader(file)
+        let file_size = file.metadata().map_err(ErrorKind::Io)?.len();
+        Self::from_sized_reader(file, file_size)
+    }
+
+    /// Loads cached data with a known size from the given reader.
+    ///
+    /// # Errors
+    ///
+    /// If the size cannot be represented by an [`AlignedVec`], or if the
+    /// reader contains fewer bytes than expected, then this returns an error.
+    fn from_sized_reader(mut reader: impl std::io::Read, file_size: u64) -> Result<Self, Error> {
+        let file_size = usize::try_from(file_size)
+            .ok()
+            .filter(|&file_size| file_size <= AlignedVec::<16>::MAX_CAPACITY)
+            .ok_or_else(|| {
+                ErrorKind::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "cache entry file size of {file_size} bytes exceeds the maximum supported \
+                         size of {} bytes",
+                        AlignedVec::<16>::MAX_CAPACITY,
+                    ),
+                ))
+            })?;
+
+        let mut aligned_bytes = AlignedVec::with_capacity(file_size);
+        aligned_bytes.resize(file_size, 0);
+        std::io::Read::read_exact(&mut reader, aligned_bytes.as_mut_slice())
+            .map_err(ErrorKind::Io)?;
+        Self::from_aligned_bytes(aligned_bytes)
     }
 
     /// Loads cached data and its associated HTTP cache policy from the given
@@ -974,5 +999,74 @@ impl DataWithCachePolicy {
             return Err(ErrorKind::ArchiveRead(msg).into());
         }
         Ok(len_usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::NamedTempFile;
+
+    use super::DataWithCachePolicy;
+    use crate::ErrorKind;
+    use crate::httpcache::CachePolicyBuilder;
+
+    fn serialized_cache_entry(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let request = reqwest::Request::new(
+            http::Method::GET,
+            reqwest::Url::parse("https://example.com/simple/package/")?,
+        );
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(http::StatusCode::OK)
+                .body("")?,
+        );
+        let cache_policy = CachePolicyBuilder::new(&request).build(&response);
+        Ok(DataWithCachePolicy::serialize(&cache_policy, data)?)
+    }
+
+    #[test]
+    fn read_cache_entry_from_file_with_exact_capacity() -> anyhow::Result<()> {
+        let data = vec![42; 4_113];
+        let serialized = serialized_cache_entry(&data)?;
+        let mut file = NamedTempFile::new()?;
+        file.write_all(&serialized)?;
+        file.flush()?;
+
+        let cached = DataWithCachePolicy::from_path_sync(file.path())?;
+
+        assert_eq!(cached.data.as_slice(), data);
+        assert_eq!(cached.data.capacity(), serialized.len());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_short_sized_file_read() -> anyhow::Result<()> {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(b"short cache entry")?;
+        let file_size = file.as_file().metadata()?.len();
+        file.as_file().set_len(file_size - 1)?;
+
+        let Err(error) = DataWithCachePolicy::from_sized_reader(file.reopen()?, file_size) else {
+            anyhow::bail!("expected a short read to fail");
+        };
+
+        assert!(
+            matches!(error.kind(), ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_file_size_larger_than_aligned_vec_capacity() -> anyhow::Result<()> {
+        let Err(error) = DataWithCachePolicy::from_sized_reader(std::io::empty(), u64::MAX) else {
+            anyhow::bail!("expected an oversized file to fail");
+        };
+
+        assert!(
+            matches!(error.kind(), ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::InvalidData)
+        );
+        Ok(())
     }
 }
